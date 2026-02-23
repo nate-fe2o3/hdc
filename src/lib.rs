@@ -39,11 +39,9 @@ impl Hash for BinaryHV {
     }
 }
 
-impl BinaryHV {
-    pub fn new() -> Self {
-        let mut rng = rand::rng();
-        let arr: [u64; 256] = rng.random();
-        Self(arr)
+impl Default for BinaryHV {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -85,7 +83,7 @@ impl ShrAssign<u64> for BinaryHV {
         if rhs == 0 {
             return; // No shift needed
         }
-        let mut deshift = self.0.clone().map(|x| x << (64 - rhs));
+        let mut deshift = self.0.map(|x| x << (64 - rhs));
         deshift.rotate_right(1);
         let shift = self.0.map(|x| x >> rhs);
         let mut iter = shift.iter().zip(deshift.iter()).map(|(x,y)| x | y);
@@ -143,11 +141,10 @@ impl<K: HDC + Hash + Eq, V> AssociatedMemory<K, V> {
 
     /// Insert a value into the memory with a newly generated random key.
     /// Returns a reference to the newly created key.
-    pub fn insert(&mut self, value: V) -> &K {
+    pub fn insert(&mut self, value: V) -> K {
         let key = K::new();
         self.memory.insert(key, value);
-        // Get reference to the key we just inserted
-        self.memory.keys().last().unwrap()
+        key
     }
 
     /// Retrieve the value associated with the key most similar to the query.
@@ -184,6 +181,9 @@ pub fn majority_vote(vectors: &[BinaryHV]) -> BinaryHV {
     let n = vectors.len();
     if n == 0 { return BinaryHV([0; 256]); }
 
+    let even = n % 2 == 0;
+    let mut rng = rand::rng();
+
     // 1. Calculate required depth (number of bits needed to store N)
     // e.g., if N=1000, we need 10 bits (2^10 = 1024)
     let depth = (64 - n.leading_zeros()) as usize;
@@ -193,13 +193,14 @@ pub fn majority_vote(vectors: &[BinaryHV]) -> BinaryHV {
 
     let mut result = [0u64; 256];
 
+    let mut accumulators = [0u64; 64];
     // 2. Process one u64-lane (64 horizontal bits) at a time
     for i in 0..256 {
         // Our "vertical counter" for this lane.
         // accumulators[0] stores the 1s bit of the sum
         // accumulators[1] stores the 2s bit of the sum, etc.
         // We re-use this vector for every lane to avoid allocation overhead.
-        let mut accumulators = vec![0u64; depth];
+        accumulators[..depth].fill(0);
 
         // --- PHASE A: Vertical Addition ---
         for vector in vectors {
@@ -246,6 +247,15 @@ pub fn majority_vote(vectors: &[BinaryHV]) -> BinaryHV {
             
             // If all 64 lanes are decided, stop comparing
             if undecided_mask == 0 { break; }
+        }
+
+        // --- PHASE C: Random tiebreaker for even-count ties ---
+        // When n is even, bit positions with count == n/2 remain in
+        // undecided_mask (sum == threshold, so neither > nor <).
+        // Break these ties randomly (50/50) to avoid systematic bias.
+        if even && undecided_mask != 0 {
+            let tiebreaker: u64 = rng.random();
+            majority_mask |= undecided_mask & tiebreaker;
         }
 
         result[i] = majority_mask;
@@ -322,7 +332,7 @@ mod hdc_property_tests {
         
         // With 16K bits, similarity should be very close to 0 (within ~0.05)
         assert!(sim_to_a.ortho_within(0.05), "Bound result should be orthogonal to A, got {}", sim_to_a);
-        assert!(sim_to_b.ortho_within(0.05), "Bound result should be orthogonal to A, got {}", sim_to_a);
+        assert!(sim_to_b.ortho_within(0.05), "Bound result should be orthogonal to B, got {}", sim_to_b);
     }
 
     #[test]
@@ -368,8 +378,8 @@ mod hdc_property_tests {
         // With 3 vectors, each should have ~1/3 influence
         // Expected similarity around 0.33 (1/3 of bits match beyond random)
         assert!(sim_a.equal_within(0.75, 0.1), "Bundle should be similar to A, got {}", sim_a);
-        assert!(sim_b.equal_within(0.75, 0.1), "Bundle should be similar to B, got {}", sim_a);
-        assert!(sim_c.equal_within(0.75, 0.1), "Bundle should be similar to C, got {}", sim_a);
+        assert!(sim_b.equal_within(0.75, 0.1), "Bundle should be similar to B, got {}", sim_b);
+        assert!(sim_c.equal_within(0.75, 0.1), "Bundle should be similar to C, got {}", sim_c);
     }
 
     #[test]
@@ -380,10 +390,10 @@ mod hdc_property_tests {
         let b = BinaryHV::new();
         
         let mut result = a;
-        result.bundle(vec![a, a, a, a, b]);
+        let bund = result.bundle(vec![a, a, a, a, b]);
         
-        let sim_a = result.similarity(&a);
-        let sim_b = result.similarity(&b);
+        let sim_a = bund.similarity(&a);
+        let sim_b = bund.similarity(&b);
         
         // A appears 5 times (including self), B appears 1 time
         // Result should be much more similar to A
@@ -397,10 +407,10 @@ mod hdc_property_tests {
         // Bundling just one vector should return (approximately) that vector
         // Note: Current impl adds self, so it's bundling 2 copies
         let a = BinaryHV::new();
-        let mut result = a.clone();
-        result.bundle(vec![]); // bundles with just self
+        let result = a;
+        let bund = result.bundle(vec![]); // bundles with just self
         
-        let sim = result.similarity(&a);
+        let sim = bund.similarity(&a);
         assert!(sim > 0.99, "Bundling single vector should preserve it, got {}", sim);
     }
 
@@ -412,10 +422,10 @@ mod hdc_property_tests {
         let c = BinaryHV::new();
         let d = BinaryHV::new(); // not in bundle
         
-        let mut result = a.clone();
-        result.bundle(vec![b.clone(), c.clone()]);
+        let result = a;
+        let bund = result.bundle(vec![b, c]);
         
-        let sim_d = result.similarity(&d);
+        let sim_d = bund.similarity(&d);
         
         // D should be approximately orthogonal to the bundle
         assert!(sim_d.ortho_within(0.01), "Bundle should be orthogonal to non-member D, got {}", sim_d);
@@ -441,7 +451,7 @@ mod hdc_property_tests {
         let a = BinaryHV::new();
         let total_bits: u64 = 256 * 64;
         
-        let mut result = a.clone();
+        let mut result = a;
         result.permute(100); // rotate right by 100
         result.permute(total_bits - 100); // rotate right by (total - 100) = rotate left by 100
         
@@ -494,7 +504,7 @@ mod hdc_property_tests {
     fn permute_by_zero_is_identity() {
         // ρ⁰(A) = A
         let a = BinaryHV::new();
-        let mut permuted = a.clone();
+        let mut permuted = a;
         permuted.permute(0);
         
         let sim = a.similarity(&permuted);
@@ -574,7 +584,7 @@ mod hdc_property_tests {
         
         // And dissimilar to the original (non-permuted) vectors at wrong positions
         assert!(sequence.similarity(&a).ortho_within(0.01), "Sequence should not match A at position 0, got {}", sequence.similarity(&a));
-        assert!(sequence.similarity(&b).ortho_within(0.01), "Sequence should not match A at position 0, got {}", sequence.similarity(&b));
+        assert!(sequence.similarity(&b).ortho_within(0.01), "Sequence should not match B at position 0, got {}", sequence.similarity(&b));
     }
 
     #[test]
